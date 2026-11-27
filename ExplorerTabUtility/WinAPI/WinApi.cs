@@ -14,10 +14,15 @@ namespace ExplorerTabUtility.WinAPI;
 public static class WinApi
 {
     public const int EVENT_OBJECT_SHOW = 0x8002;
+    public const uint EVENT_OBJECT_FOCUS = 0x8005;
+    public const uint EVENT_OBJECT_SELECTION = 0x8006;
+    public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+    public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
 
     public const int WM_COMMAND = 0x111; // Send a command
 
     public const int SW_SHOWNOACTIVATE = 4; // Show window but not activated
+    public const int SW_RESTORE = 9; // Restore minimized window
 
     public const uint SWP_NOSIZE = 0x0001;
     public const uint SWP_NOZORDER = 0x0004;
@@ -144,8 +149,7 @@ public static class WinApi
         //If Minimized
         if (IsIconic(window))
         {
-            // Show the window but don't activate it, SetForegroundWindow is going to activate it. 
-            ShowWindow(window, SW_SHOWNOACTIVATE);
+            ShowWindow(window, SW_RESTORE);
         }
 
         if (SetForegroundWindow(window)) return;
