@@ -43,6 +43,11 @@ public class ExplorerWatcher : IHook
 
     private nint _eventObjectShowHookId;
     private WinEventDelegate? _eventObjectShowHookCallback;
+    private nint _eventObjectSelectionHookId;
+    private WinEventDelegate? _eventObjectSelectionHookCallback;
+    private int _isSwitchingTab;
+    private nint _lastAutoFocusedTab;
+    private long _lastAutoFocusTicks;
     private DShellWindowsEvents_WindowRegisteredEventHandler? _windowRegisteredHandler;
 
     private string _defaultLocation = null!;
@@ -144,20 +149,75 @@ public class ExplorerWatcher : IHook
     }
     public async Task SelectTabByHandle(nint windowHandle, nint tabHandle)
     {
+        if (windowHandle == 0 || tabHandle == 0) return;
+
         var tabs = Helper.GetAllExplorerTabs(windowHandle).ToArray();
         if (tabs.Length == 0) return;
 
         var activeTab = tabs[0];
-        for (var i = 0; i < tabs.Length; i++)
+        if (activeTab == tabHandle) return;
+
+        Interlocked.Increment(ref _isSwitchingTab);
+        try
         {
-            if (activeTab == tabHandle) break;
+            if (WinApi.IsIconic(windowHandle))
+                WinApi.ShowWindow(windowHandle, WinApi.SW_RESTORE);
 
-            SelectTabByIndex(windowHandle, i);
+            // Phase 1: WM_COMMAND 0xA221 supports tabs 1..8 (indices 0..7) and 9 (always last tab).
+            var directCount = Math.Min(tabs.Length, 9);
+            for (var i = 0; i < directCount; i++)
+            {
+                if (activeTab == tabHandle) return;
 
-            // ReSharper disable once AccessToModifiedClosure
-            activeTab = await Helper.DoUntilConditionAsync(
-                () => WinApi.FindWindowEx(windowHandle, 0, "ShellTabWindowClass", null),
-                h => h != activeTab);
+                SelectTabByIndex(windowHandle, i);
+
+                var previousTab = activeTab;
+                activeTab = await Helper.DoUntilConditionAsync(
+                    () => WinApi.FindWindowEx(windowHandle, 0, "ShellTabWindowClass", null),
+                    h => h != previousTab,
+                    timeMs: 250,
+                    sleepMs: 15);
+
+                if (activeTab == tabHandle) return;
+            }
+
+            // Phase 2: For >9 tabs, jump to tab 8 and step forward with Ctrl+Tab for tabs #9..#(N-1).
+            if (tabs.Length > 9 && activeTab != tabHandle)
+            {
+                WinApi.RestoreWindowToForeground(windowHandle);
+
+                SelectTabByIndex(windowHandle, 7);
+                var previousTab = activeTab;
+                activeTab = await Helper.DoUntilConditionAsync(
+                    () => WinApi.FindWindowEx(windowHandle, 0, "ShellTabWindowClass", null),
+                    h => h != previousTab,
+                    timeMs: 250,
+                    sleepMs: 15);
+
+                if (activeTab == tabHandle) return;
+
+                var remainingSteps = tabs.Length - 8;
+                for (var step = 0; step < remainingSteps; step++)
+                {
+                    if (activeTab == tabHandle) return;
+
+                    WinApi.RestoreWindowToForeground(windowHandle);
+                    KeyboardSimulator.ModifiedKeyStroke(VirtualKey.LeftControl, VirtualKey.Tab);
+
+                    previousTab = activeTab;
+                    activeTab = await Helper.DoUntilConditionAsync(
+                        () => WinApi.FindWindowEx(windowHandle, 0, "ShellTabWindowClass", null),
+                        h => h != previousTab,
+                        timeMs: 250,
+                        sleepMs: 15);
+
+                    if (activeTab == tabHandle) return;
+                }
+            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _isSwitchingTab);
         }
     }
     public void SelectLastTab(nint windowHandle)
@@ -351,6 +411,88 @@ public class ExplorerWatcher : IHook
         // Use real HWNDs, not COM dict count (stale COM entries can block all opens)
         if (Helper.IsCtrlShiftDown() || !HasOtherExplorerWindows(hWnd)) return;
         Helper.HideWindow(hWnd, SettingsManager.HaveThemeIssue);
+    }
+    private static nint FindAncestorExplorerTab(nint hWnd)
+    {
+        var current = hWnd;
+        for (var depth = 0; depth < 12 && current != 0; depth++)
+        {
+            if (WinApi.IsWindowHasClassName(current, "ShellTabWindowClass"))
+                return current;
+
+            current = WinApi.GetParent(current);
+        }
+
+        return 0;
+    }
+    private void OnObjectSelection(nint hWinEventHook, uint eventType, nint hWnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+    {
+        if ((!_isForcingTabs && !_reuseTabs) || hWnd == 0 || idObject == 0) return;
+        if (Volatile.Read(ref _isSwitchingTab) != 0) return;
+
+        // Only react to item selection/focus inside Explorer's file list view
+        if (!WinApi.IsWindowHasClassName(hWnd, "DirectUIHWND")) return;
+
+        var tabHandle = FindAncestorExplorerTab(hWnd);
+        if (tabHandle == 0) return;
+
+        var windowHandle = WinApi.GetParent(tabHandle);
+        if (!Helper.IsFileExplorerWindow(windowHandle)) return;
+
+        // Already the active tab: nothing to switch
+        var activeTab = GetActiveTabHandle(windowHandle);
+        if (activeTab == 0 || activeTab == tabHandle) return;
+
+        // Ignore newly created tabs that are still initializing
+        if (Monitor.TryEnter(_windowEntryDictLock))
+        {
+            try
+            {
+                if (_windowEntryDict.TryGetValue(tabHandle, out WindowEntry entry) &&
+                    !Helper.IsTimeUp(entry.Value.CreatedAt, 1_500))
+                    return;
+            }
+            finally
+            {
+                Monitor.Exit(_windowEntryDictLock);
+            }
+        }
+
+        // Debounce repeated focus/selection events for the same background tab
+        var now = Stopwatch.GetTimestamp();
+        if (_lastAutoFocusedTab == tabHandle && !Helper.IsTimeUp(_lastAutoFocusTicks, 500))
+            return;
+
+        _lastAutoFocusedTab = tabHandle;
+        _lastAutoFocusTicks = now;
+
+        _ = ActivateBackgroundTabAsync(windowHandle, tabHandle);
+    }
+    private async Task ActivateBackgroundTabAsync(nint windowHandle, nint tabHandle)
+    {
+        if (!await _toOpenWindowsLock.WaitAsync(0))
+            return;
+
+        try
+        {
+            if (!WinApi.IsWindow(windowHandle) || !WinApi.IsWindow(tabHandle))
+                return;
+
+            if (GetActiveTabHandle(windowHandle) == tabHandle)
+                return;
+
+            WinApi.RestoreWindowToForeground(windowHandle);
+            await SelectTabByHandle(windowHandle, tabHandle);
+            WinApi.RestoreWindowToForeground(windowHandle);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"Auto-focus background tab failed: {ex}");
+        }
+        finally
+        {
+            _toOpenWindowsLock.Release();
+        }
     }
     private InternetExplorer? GetRecentlyCreatedWindow(out WindowInfo? windowInfo)
     {
@@ -691,6 +833,7 @@ public class ExplorerWatcher : IHook
                     windowHandle = WinApi.GetParent(existingTab);
                     if (Helper.IsFileExplorerWindow(windowHandle))
                     {
+                        WinApi.RestoreWindowToForeground(windowHandle);
                         await SelectTabByHandle(windowHandle, existingTab);
                         var existingWindow = GetWindowByTabHandle(existingTab);
                         if (existingWindow != null)
@@ -1186,6 +1329,18 @@ public class ExplorerWatcher : IHook
         _eventObjectShowHookCallback = OnWindowShown;
         _eventObjectShowHookId = WinApi.SetWinEventHook(WinApi.EVENT_OBJECT_SHOW, WinApi.EVENT_OBJECT_SHOW, 0, _eventObjectShowHookCallback, 0, 0, 0);
 
+        // Hook focus/selection events so external "Show in folder" calls (SHOpenFolderAndSelectItems)
+        // targeting an already-open background tab automatically switch to and focus that tab.
+        _eventObjectSelectionHookCallback = OnObjectSelection;
+        _eventObjectSelectionHookId = WinApi.SetWinEventHook(
+            WinApi.EVENT_OBJECT_FOCUS,
+            WinApi.EVENT_OBJECT_SELECTION,
+            0,
+            _eventObjectSelectionHookCallback,
+            0,
+            0,
+            WinApi.WINEVENT_OUTOFCONTEXT | WinApi.WINEVENT_SKIPOWNPROCESS);
+
         // Hook the event handlers for already-open windows
         var hasOpen = false;
         var count = _shellWindows.Count;
@@ -1236,6 +1391,12 @@ public class ExplorerWatcher : IHook
             WinApi.UnhookWinEvent(_eventObjectShowHookId);
             _eventObjectShowHookCallback = null;
             _eventObjectShowHookId = 0;
+        }
+        if (_eventObjectSelectionHookCallback != null)
+        {
+            WinApi.UnhookWinEvent(_eventObjectSelectionHookId);
+            _eventObjectSelectionHookCallback = null;
+            _eventObjectSelectionHookId = 0;
         }
 
         // Unsubscribe from each InternetExplorer instance's events
